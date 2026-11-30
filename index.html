@@ -220,7 +220,7 @@ const mkPass=()=>rnd(15)+'!a7';
 const mkDob=()=>new Date(1990+(Math.random()*12|0),Math.random()*12|0,1+(Math.random()*27|0)).toISOString().slice(0,10);
 
 /* ---------- 캡차 ---------- */
-let hcRes=null,hcTimer=null,hcSeq=0,hcCur=null,hcReason=null;
+let hcRes=null,hcTimer=null,hcSeq=0,hcCur=null;
 
 function loadHcaptcha(){
   return new Promise((resolve,reject)=>{
@@ -246,22 +246,29 @@ function renderWidget(){
   const box=document.createElement('div');
   box.id='hcbox_'+(++hcSeq);
   $('hc').appendChild(box);
+  const invisible=!!hcCur.invisible;
+  let wid=null;
   try{
-    hcaptcha.render(box,{sitekey:hcCur.sitekey,enterprise:true,
+    wid=hcaptcha.render(box,{sitekey:hcCur.sitekey,enterprise:true,
+      size:invisible?'invisible':'normal',
       rqdata:hcCur.rqdata||undefined,
       callback:t=>finish(t,'ok'),
       'error-callback':()=>log('위젯 오류 — 위젯 다시 열기를 눌러주세요','bad'),
       'expired-callback':()=>log('캡차 만료 — 다시 풀어주세요','bad')});
   }catch(e){
     log('위젯 렌더 실패: '+e.message,'bad');
+    return;
+  }
+  if(invisible){
+    setTimeout(()=>{try{hcaptcha.execute(wid);}catch(e){}},150);
   }
 }
 
-async function solveManual(sitekey,rqdata,round){
-  hcCur={sitekey,rqdata:rqdata||null};
+async function solveManual(cap,round){
+  hcCur={sitekey:cap.sitekey,rqdata:cap.rqdata,invisible:cap.invisible};
   $('hclabel').textContent = round>1
     ? `캡차가 거부되었습니다 — 다시 풀어주세요 (${round}회차)`
-    : '캡차를 풀어주세요';
+    : (cap.invisible?'자동 확인 중 — 필요하면 문제를 풀어주세요':'캡차를 풀어주세요');
   $('modal').classList.remove('hide');
   await loadHcaptcha();
   return new Promise((resolve,reject)=>{
@@ -284,11 +291,11 @@ function finish(tok,reason){
 
 $('hcreload').onclick=()=>{ if(hcCur&&window.hcaptcha)renderWidget(); };
 
-async function solve(sitekey,rqdata,round){
-  if(S.cmode==='manual')return solveManual(sitekey,rqdata,round);
-  const p=new URLSearchParams({key:S.key,method:'hcaptcha',sitekey,
+async function solve(cap,round){
+  if(S.cmode==='manual')return solveManual(cap,round);
+  const p=new URLSearchParams({key:S.key,method:'hcaptcha',sitekey:cap.sitekey,
     pageurl:'https://discord.com/register',json:'1',enterprise:'1',invisible:'1'});
-  if(rqdata)p.set('data',rqdata);
+  if(cap.rqdata)p.set('data',cap.rqdata);
   const a=await call('cap','/in.php',{method:'POST',body:p});
   if(a.data.status!==1)throw new Error('캡차 접수 실패: '+(a.data.request||a.status));
   const id=a.data.request;
@@ -341,9 +348,12 @@ async function createOne(idx){
     }
   }
   const email=mail?.address||(rnd(10).toLowerCase()+'@example.com');
-  const sessionId=hex(32);
   const body={email,username:mkUser(),password:mkPass(),consent:true,
-    date_of_birth:mkDob(),gift_code_sku_id:null,fingerprint:hex(32),captcha_key:null};
+    date_of_birth:mkDob(),gift_code_sku_id:null,fingerprint:hex(32)};
+
+  /* 캡차 정답은 본문이 아니라 헤더로 보낸다 (X-Captcha-*).
+     값은 서버가 내려준 회차 값만 사용하고, 회차마다 전부 초기화한다. */
+  let capHdr={};
 
   let attempts=0,capRounds=0,total=0;
 
@@ -352,11 +362,12 @@ async function createOne(idx){
     if(++total>80)throw new Error('요청 과다 중단');
     if(attempts>=6)throw new Error('재시도 초과');
 
-    const r=await call('api','/auth/register',{method:'POST',headers:dHeaders(),
+    const r=await call('api','/auth/register',{method:'POST',headers:dHeaders(capHdr),
       body:JSON.stringify(body),referrer:'https://discord.com/register',referrerPolicy:'origin'});
 
     if(!r.status){
-      attempts++;log(`#${idx} 연결 실패 — ${r.data.raw||''}`,'bad');
+      attempts++;capHdr={};
+      log(`#${idx} 연결 실패 — ${r.data.raw||''}`,'bad');
       await sleep(3000);body.fingerprint=hex(32);continue;
     }
     if(r.status===200&&r.data.token){
@@ -378,7 +389,7 @@ async function createOne(idx){
     if(r.status===429){
       const w=(r.data.retry_after||6);
       log(`레이트리밋 ${w.toFixed(1)}s 대기`);
-      await sleep(w*1000+500);body.fingerprint=hex(32);continue;
+      await sleep(w*1000+500);body.fingerprint=hex(32);capHdr={};continue;
     }
     if(r.data.captcha_sitekey){
       if(S.cmode==='skip'){log(`#${idx} 캡차 발생 → 건너뜀`,'bad');throw new Error('캡차 회피');}
@@ -386,53 +397,50 @@ async function createOne(idx){
       if(svc!=='hcaptcha'){log(`#${idx} 미지원 캡차: ${svc}`,'bad');throw new Error('미지원 캡차');}
       if(capRounds>=8)throw new Error('캡차 반복 초과');
 
-      const sitekey=r.data.captcha_sitekey;
-      const rqdata=r.data.captcha_rqdata||null;
-      const rqtoken=r.data.captcha_rqtoken||null;
-
-      /* 이전 회차 캡차 흔적 전부 제거 */
-      delete body.captcha_key;
-      delete body.captcha_session_id;
-      delete body.captcha_rqdata;
-      delete body.captcha_rqtoken;
+      const cap={
+        sitekey:r.data.captcha_sitekey,
+        rqdata:r.data.captcha_rqdata||null,
+        rqtoken:r.data.captcha_rqtoken||null,
+        sessionId:r.data.captcha_session_id||null,
+        invisible:!!r.data.should_serve_invisible
+      };
 
       capRounds++;
+      const why=Array.isArray(r.data.captcha_key)?r.data.captcha_key.join(','):'';
       log(S.cmode==='manual'
-        ? `#${idx} 캡차 대기 — 화면에서 풀어주세요 (${capRounds}/8)`
+        ? `#${idx} 캡차 대기 (${capRounds}/8)${why?' — '+why:''}`
         : `#${idx} 캡차 풀이 중 (${capRounds}/8)`);
 
       let key;
       try{
-        key=await solve(sitekey,rqdata,capRounds);
+        key=await solve(cap,capRounds);
       }catch(e){
         log(`#${idx} ${e.message}`,'bad');
         throw e;
       }
 
-      body.captcha_key=key;
-      body.captcha_session_id=sessionId;
-      if(rqtoken)body.captcha_rqtoken=rqtoken;
-      if(rqdata)body.captcha_rqdata=rqdata;
+      capHdr={'X-Captcha-Key':key};
+      if(cap.sessionId)capHdr['X-Captcha-Session-Id']=cap.sessionId;
+      if(cap.rqtoken)capHdr['X-Captcha-Rqtoken']=cap.rqtoken;
 
-      await sleep(1200);
+      await sleep(400);
       continue;
     }
     if(r.status===403){
-      attempts++;
+      attempts++;capHdr={};
       log(`#${idx} 403 차단 — ${JSON.stringify(r.data).slice(0,140)}`,'bad');
       await sleep(3000+Math.random()*4000);
       body.fingerprint=hex(32);body.username=mkUser();continue;
     }
     if(r.status===400&&r.data.code===50035){
-      attempts++;
+      attempts++;capHdr={};
       log(`#${idx} 입력값 거부 → 재생성`,'bad');
       body.username=mkUser();
       body.email=mail?.address||(rnd(10).toLowerCase()+'@example.com');
       body.fingerprint=hex(32);
-      delete body.captcha_key;delete body.captcha_rqdata;delete body.captcha_rqtoken;
       await sleep(1500);continue;
     }
-    attempts++;
+    attempts++;capHdr={};
     log(`실패 ${r.status} ${JSON.stringify(r.data).slice(0,120)}`,'bad');
     body.fingerprint=hex(32);body.username=mkUser();await sleep(2500);
   }
