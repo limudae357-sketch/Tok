@@ -84,10 +84,13 @@ button.sec{background:#2a3140}button:disabled{opacity:.45}
 
 <div id="modal" class="hide">
   <div class="card" style="max-width:400px;width:100%;margin:0">
-    <label>캡차를 풀어주세요</label>
+    <label id="hclabel">캡차를 풀어주세요</label>
     <div id="hc"></div>
     <div style="height:8px"></div>
-    <button class="sec" onclick="finish(null)">건너뛰기</button>
+    <div class="row">
+      <button class="sec" id="hcreload">위젯 다시 열기</button>
+      <button class="sec" onclick="finish(null,'skip')">건너뛰기</button>
+    </div>
   </div>
 </div>
 
@@ -118,7 +121,7 @@ for(const k of ['key','invite','count','threads','delay','verify','relay','cmode
 }
 function syncMode(){
   $('mdesc').textContent = S.cmode==='manual'
-    ? '캡차가 뜨면 위젯이 열립니다. 풀고 넘기면 됩니다. 동시 실행은 1로 두세요.'
+    ? '캡차가 뜨면 위젯이 열립니다. 풀고 넘기면 됩니다. 거부되면 자동으로 다시 뜹니다. 동시 실행은 1로 두세요.'
     : S.cmode==='skip' ? '캡차가 뜨면 그 계정을 버리고 다음으로 넘어갑니다.'
     : '2Captcha가 대신 풉니다. 계정당 3~6원.';
   $('threads').disabled = S.cmode==='manual';
@@ -217,34 +220,72 @@ const mkPass=()=>rnd(15)+'!a7';
 const mkDob=()=>new Date(1990+(Math.random()*12|0),Math.random()*12|0,1+(Math.random()*27|0)).toISOString().slice(0,10);
 
 /* ---------- 캡차 ---------- */
-let hcRes=null,hcTimer=null;
+let hcRes=null,hcTimer=null,hcSeq=0,hcCur=null,hcReason=null;
 
-function solveManual(sitekey,rqdata){
+function loadHcaptcha(){
   return new Promise((resolve,reject)=>{
-    $('hc').innerHTML='<div id="hcbox"></div>';
-    $('modal').classList.remove('hide');
-    hcRes={resolve,reject};
-    const draw=()=>{
-      try{
-        hcaptcha.render('hcbox',{sitekey,enterprise:true,rqdata:rqdata||undefined,
-          callback:t=>finish(t),
-          'error-callback':()=>log('위젯 오류 — 건너뛰거나 새로고침','bad')});
-      }catch(e){log('위젯 렌더 실패: '+e.message,'bad');}
-    };
-    const w=setInterval(()=>{if(window.hcaptcha){clearInterval(w);draw();}},200);
-    hcTimer=setTimeout(()=>finish(null),180000);
+    if(window.hcaptcha&&window.hcaptcha.render)return resolve();
+    let s=document.querySelector('script[src*="js.hcaptcha.com"]');
+    if(!s){
+      s=document.createElement('script');
+      s.src='https://js.hcaptcha.com/1/api.js?render=explicit';
+      s.async=true;s.defer=true;
+      document.head.appendChild(s);
+    }
+    const t0=Date.now();
+    const i=setInterval(()=>{
+      if(window.hcaptcha&&window.hcaptcha.render){clearInterval(i);resolve();}
+      else if(Date.now()-t0>20000){clearInterval(i);reject(new Error('hCaptcha 스크립트 로드 실패'));}
+    },150);
   });
 }
-function finish(tok){
+
+function renderWidget(){
+  if(!hcCur)return;
+  $('hc').innerHTML='';
+  const box=document.createElement('div');
+  box.id='hcbox_'+(++hcSeq);
+  $('hc').appendChild(box);
+  try{
+    hcaptcha.render(box,{sitekey:hcCur.sitekey,enterprise:true,
+      rqdata:hcCur.rqdata||undefined,
+      callback:t=>finish(t,'ok'),
+      'error-callback':()=>log('위젯 오류 — 위젯 다시 열기를 눌러주세요','bad'),
+      'expired-callback':()=>log('캡차 만료 — 다시 풀어주세요','bad')});
+  }catch(e){
+    log('위젯 렌더 실패: '+e.message,'bad');
+  }
+}
+
+async function solveManual(sitekey,rqdata,round){
+  hcCur={sitekey,rqdata:rqdata||null};
+  $('hclabel').textContent = round>1
+    ? `캡차가 거부되었습니다 — 다시 풀어주세요 (${round}회차)`
+    : '캡차를 풀어주세요';
+  $('modal').classList.remove('hide');
+  await loadHcaptcha();
+  return new Promise((resolve,reject)=>{
+    hcRes={resolve,reject};
+    renderWidget();
+    clearTimeout(hcTimer);
+    hcTimer=setTimeout(()=>finish(null,'timeout'),300000);
+  });
+}
+
+function finish(tok,reason){
   clearTimeout(hcTimer);
   $('modal').classList.add('hide');
   if(!hcRes)return;
-  if(tok)hcRes.resolve(tok);else hcRes.reject(new Error('수동 캡차 취소/시간초과'));
-  hcRes=null;
+  const r=hcRes;hcRes=null;hcCur=null;
+  if(tok)r.resolve(tok);
+  else if(reason==='skip')r.reject(new Error('캡차 건너뜀'));
+  else r.reject(new Error('캡차 시간초과'));
 }
 
-async function solve(sitekey,rqdata){
-  if(S.cmode==='manual')return solveManual(sitekey,rqdata);
+$('hcreload').onclick=()=>{ if(hcCur&&window.hcaptcha)renderWidget(); };
+
+async function solve(sitekey,rqdata,round){
+  if(S.cmode==='manual')return solveManual(sitekey,rqdata,round);
   const p=new URLSearchParams({key:S.key,method:'hcaptcha',sitekey,
     pageurl:'https://discord.com/register',json:'1',enterprise:'1',invisible:'1'});
   if(rqdata)p.set('data',rqdata);
@@ -300,16 +341,22 @@ async function createOne(idx){
     }
   }
   const email=mail?.address||(rnd(10).toLowerCase()+'@example.com');
+  const sessionId=hex(32);
   const body={email,username:mkUser(),password:mkPass(),consent:true,
     date_of_birth:mkDob(),gift_code_sku_id:null,fingerprint:hex(32),captcha_key:null};
 
-  for(let a=0;a<5;a++){
+  let attempts=0,capRounds=0,total=0;
+
+  while(true){
     if(STOP)throw new Error('중단');
+    if(++total>80)throw new Error('요청 과다 중단');
+    if(attempts>=6)throw new Error('재시도 초과');
+
     const r=await call('api','/auth/register',{method:'POST',headers:dHeaders(),
       body:JSON.stringify(body),referrer:'https://discord.com/register',referrerPolicy:'origin'});
 
     if(!r.status){
-      log(`#${idx} 연결 실패 — ${r.data.raw||''}`,'bad');
+      attempts++;log(`#${idx} 연결 실패 — ${r.data.raw||''}`,'bad');
       await sleep(3000);body.fingerprint=hex(32);continue;
     }
     if(r.status===200&&r.data.token){
@@ -335,29 +382,60 @@ async function createOne(idx){
     }
     if(r.data.captcha_sitekey){
       if(S.cmode==='skip'){log(`#${idx} 캡차 발생 → 건너뜀`,'bad');throw new Error('캡차 회피');}
-      log(S.cmode==='manual'?`#${idx} 캡차 대기 — 화면에서 풀어주세요`:`#${idx} 캡차 풀이 중`);
+      const svc=r.data.captcha_service||'hcaptcha';
+      if(svc!=='hcaptcha'){log(`#${idx} 미지원 캡차: ${svc}`,'bad');throw new Error('미지원 캡차');}
+      if(capRounds>=8)throw new Error('캡차 반복 초과');
+
+      const sitekey=r.data.captcha_sitekey;
+      const rqdata=r.data.captcha_rqdata||null;
+      const rqtoken=r.data.captcha_rqtoken||null;
+
+      /* 이전 회차 캡차 흔적 전부 제거 */
+      delete body.captcha_key;
+      delete body.captcha_session_id;
+      delete body.captcha_rqdata;
+      delete body.captcha_rqtoken;
+
+      capRounds++;
+      log(S.cmode==='manual'
+        ? `#${idx} 캡차 대기 — 화면에서 풀어주세요 (${capRounds}/8)`
+        : `#${idx} 캡차 풀이 중 (${capRounds}/8)`);
+
       let key;
-      try{key=await solve(r.data.captcha_sitekey,r.data.captcha_rqdata);}
-      catch(e){log(`#${idx} ${e.message}`,'bad');throw e;}
-      body.captcha_key=key;body.captcha_session_id=hex(32);
-      if(r.data.captcha_rqtoken)body.captcha_rqtoken=r.data.captcha_rqtoken;
-      if(r.data.captcha_rqdata)body.captcha_rqdata=r.data.captcha_rqdata;
+      try{
+        key=await solve(sitekey,rqdata,capRounds);
+      }catch(e){
+        log(`#${idx} ${e.message}`,'bad');
+        throw e;
+      }
+
+      body.captcha_key=key;
+      body.captcha_session_id=sessionId;
+      if(rqtoken)body.captcha_rqtoken=rqtoken;
+      if(rqdata)body.captcha_rqdata=rqdata;
+
+      await sleep(1200);
       continue;
     }
     if(r.status===403){
+      attempts++;
       log(`#${idx} 403 차단 — ${JSON.stringify(r.data).slice(0,140)}`,'bad');
       await sleep(3000+Math.random()*4000);
       body.fingerprint=hex(32);body.username=mkUser();continue;
     }
     if(r.status===400&&r.data.code===50035){
+      attempts++;
       log(`#${idx} 입력값 거부 → 재생성`,'bad');
-      body.username=mkUser();body.email=mail?.address||(rnd(10).toLowerCase()+'@example.com');
-      body.fingerprint=hex(32);await sleep(1500);continue;
+      body.username=mkUser();
+      body.email=mail?.address||(rnd(10).toLowerCase()+'@example.com');
+      body.fingerprint=hex(32);
+      delete body.captcha_key;delete body.captcha_rqdata;delete body.captcha_rqtoken;
+      await sleep(1500);continue;
     }
+    attempts++;
     log(`실패 ${r.status} ${JSON.stringify(r.data).slice(0,120)}`,'bad');
     body.fingerprint=hex(32);body.username=mkUser();await sleep(2500);
   }
-  throw new Error('재시도 초과');
 }
 
 async function join(token,invite){
@@ -393,7 +471,7 @@ $('start').onclick=async()=>{
   setStat(STOP?'중단됨':'완료');log('종료','ok');
 };
 
-$('stop').onclick=()=>{STOP=true;finish(null);log('중단 요청');};
+$('stop').onclick=()=>{STOP=true;finish(null,'skip');log('중단 요청');};
 $('copyAll').onclick=()=>{navigator.clipboard.writeText(TOKENS.map(t=>t.token).join('\n'));log('전체 토큰 복사됨');};
 $('dl').onclick=()=>{
   const blob=new Blob([TOKENS.map(t=>`${t.email}:${t.password}:${t.token}`).join('\n')],{type:'text/plain'});
